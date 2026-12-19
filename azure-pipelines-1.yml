@@ -1,0 +1,51 @@
+trigger:
+  - main
+
+pool:
+  name: 'Default' # Change to 'Ubuntu-VM-Pool' if you created a custom pool
+
+steps:
+  # 1. Checkout full git history so TruffleHog can scan past commits
+  - checkout: self
+    fetchDepth: 0
+    displayName: 'Checkout Full Repository History'
+
+  # 2. Verify scanner versions on the VMware agent
+  - bash: |
+      echo "Checking installed scanners..."
+      trivy --version
+      trufflehog --version
+    displayName: 'Verify Trivy & TruffleHog'
+
+  # 3. Run TruffleHog Secret Scan
+  - bash: |
+      mkdir -p $(Build.ArtifactStagingDirectory)/security-reports
+      trufflehog git file://. \
+        --only-verified \
+        --json > $(Build.ArtifactStagingDirectory)/security-reports/trufflehog-report.json
+      
+      echo "TruffleHog scan complete. Summary:"
+      cat $(Build.ArtifactStagingDirectory)/security-reports/trufflehog-report.json
+    displayName: 'Run TruffleHog Secret Scan'
+    continueOnError: true # Set to false if you want verified secrets to fail the build
+
+  # 4. Run Trivy Filesystem Vulnerability & Misconfiguration Scan
+  - bash: |
+      trivy fs . \
+        --scanners vuln,misconfig \
+        --severity HIGH,CRITICAL \
+        --format table \
+        --output $(Build.ArtifactStagingDirectory)/security-reports/trivy-report.txt
+      
+      cat $(Build.ArtifactStagingDirectory)/security-reports/trivy-report.txt
+    displayName: 'Run Trivy Vulnerability Scan'
+    continueOnError: true # Set to false to block builds on HIGH/CRITICAL findings
+
+  # 5. Publish Security Reports as Pipeline Artifacts
+  - task: PublishBuildArtifacts@1
+    displayName: 'Publish Security Scan Reports'
+    condition: always()
+    inputs:
+      PathtoPublish: '$(Build.ArtifactStagingDirectory)/security-reports'
+      ArtifactName: 'SecurityReports'
+      publishLocation: 'Container'
