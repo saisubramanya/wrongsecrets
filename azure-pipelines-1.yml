@@ -1,51 +1,57 @@
 trigger:
-  - main
+  branches:
+    include:
+      - main
 
 pool:
-  name: 'Default' # Change to 'Ubuntu-VM-Pool' if you created a custom pool
+  name: 'Default' # Change to 'Default' if your Ubuntu agent is in Default
+  demands:
+    - Agent.OS -equals Linux
+
+variables:
+  REPORT_DIR: '$(Build.ArtifactStagingDirectory)/security-reports'
 
 steps:
-  # 1. Checkout full git history so TruffleHog can scan past commits
   - checkout: self
     fetchDepth: 0
-    displayName: 'Checkout Full Repository History'
+    displayName: 'Checkout Repository (Full History)'
 
-  # 2. Verify scanner versions on the VMware agent
   - bash: |
-      echo "Checking installed scanners..."
+      set -e
+      mkdir -p "$(REPORT_DIR)"
+      echo "Running on OS: $(Agent.OS) | Agent: $(Agent.Name)"
       trivy --version
       trufflehog --version
-    displayName: 'Verify Trivy & TruffleHog'
+    displayName: 'Verify Trivy & TruffleHog on Agent'
 
-  # 3. Run TruffleHog Secret Scan
-  - bash: |
-      mkdir -p $(Build.ArtifactStagingDirectory)/security-reports
-      trufflehog git file://. \
-        --only-verified \
-        --json > $(Build.ArtifactStagingDirectory)/security-reports/trufflehog-report.json
-      
-      echo "TruffleHog scan complete. Summary:"
-      cat $(Build.ArtifactStagingDirectory)/security-reports/trufflehog-report.json
-    displayName: 'Run TruffleHog Secret Scan'
-    continueOnError: true # Set to false if you want verified secrets to fail the build
-
-  # 4. Run Trivy Filesystem Vulnerability & Misconfiguration Scan
   - bash: |
       trivy fs . \
-        --scanners vuln,misconfig \
+        --scanners vuln,misconfig,secret \
         --severity HIGH,CRITICAL \
         --format table \
-        --output $(Build.ArtifactStagingDirectory)/security-reports/trivy-report.txt
-      
-      cat $(Build.ArtifactStagingDirectory)/security-reports/trivy-report.txt
-    displayName: 'Run Trivy Vulnerability Scan'
-    continueOnError: true # Set to false to block builds on HIGH/CRITICAL findings
+        --output "$(REPORT_DIR)/trivy-report.txt"
 
-  # 5. Publish Security Reports as Pipeline Artifacts
+      trivy fs . \
+        --scanners vuln,misconfig,secret \
+        --severity HIGH,CRITICAL \
+        --format json \
+        --output "$(REPORT_DIR)/trivy-report.json"
+
+      cat "$(REPORT_DIR)/trivy-report.txt"
+    displayName: 'Run Trivy Security Scan'
+
+  - bash: |
+      trufflehog git file://. \
+        --no-update \
+        --json > "$(REPORT_DIR)/trufflehog-report.json"
+
+      echo "TruffleHog findings count: $(wc -l < "$(REPORT_DIR)/trufflehog-report.json")"
+    displayName: 'Run TruffleHog Secret Scan'
+
   - task: PublishBuildArtifacts@1
-    displayName: 'Publish Security Scan Reports'
     condition: always()
     inputs:
-      PathtoPublish: '$(Build.ArtifactStagingDirectory)/security-reports'
-      ArtifactName: 'SecurityReports'
+      PathtoPublish: '$(REPORT_DIR)'
+      ArtifactName: 'SecurityScanReports'
       publishLocation: 'Container'
+    displayName: 'Publish Security Scan Reports'
