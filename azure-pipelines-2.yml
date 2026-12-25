@@ -1,4 +1,5 @@
-# Runs security-scan.mjs (same folder, repo root; no Python needed) on an Ubuntu or Windows agent.
+# Self-contained security scan for Ubuntu and Windows agents. This is the only file needed:
+# the scan script is embedded in the "Create scan script" step.
 # Order: prepare -> Trivy -> TruffleHog -> Salesforce Code Analyzer -> final gate.
 
 trigger: none
@@ -23,6 +24,7 @@ parameters:
     default: auto
 
 variables:
+  SCAN_SCRIPT: $(Agent.TempDirectory)/security-scan.mjs
   SCAN_WORKDIR: $(Agent.TempDirectory)/secscan
   SCAN_REPO: ${{ parameters.repository }}
   NODE_USE_ENV_PROXY: 1   # lets Node downloads honour HTTPS_PROXY on agents behind a proxy
@@ -49,30 +51,657 @@ jobs:
         inputs:
           versionSpec: '22.x'
 
-      - script: node security-scan.mjs prepare
+      # Writes the embedded script to the agent's temp folder. It is passed in three parts
+      # because Windows limits the length of one environment variable.
+      - script: node -e "const e=process.env;require('fs').writeFileSync(e.SCAN_SCRIPT,[e.PART_1,e.PART_2,e.PART_3].join('\n'))"
+        displayName: Create scan script
+        env:
+          PART_1: |
+            #!/usr/bin/env node
+            /*
+             * Security scan for Azure DevOps repositories. No Python and no npm packages of its own.
+             * Runs unchanged on Ubuntu and Windows agents.
+             *
+             * Order of execution:
+             *   1. prepare     find the first repo in the ADO project and clone it with full history
+             *   2. trivy       dependency vulnerabilities + infrastructure misconfigurations
+             *   3. trufflehog  secrets in the full git history
+             *   4. sfca        Salesforce Code Analyzer v5 (Apex, LWC, Visualforce)
+             *   5. gate        combined report and final PASS / FAIL
+             *
+             * Usage:   node security-scan.mjs all        (or a single stage name)
+             * Needs:   Node.js 20+ with npm, git 2.31+. Java is downloaded if the agent has none.
+             * Exit:    0 = pass, 1 = security gate failed, 2 = scan could not run (also fails the build)
+             *
+             * Environment variables:
+             *   SYSTEM_COLLECTIONURI, SYSTEM_TEAMPROJECT   set automatically by Azure Pipelines
+             *   SYSTEM_ACCESSTOKEN   pipeline token (must be mapped in YAML)
+             *   ADO_PAT              optional PAT with Code (Read); used instead of the pipeline token
+             *   SCAN_REPO            repo name; empty or "auto" = first repo alphabetically
+             *   SCAN_WORKDIR         working folder (default: ./secscan)
+             *   SF_RULE_SELECTOR     Code Analyzer rules (default: Recommended)
+             *   GATE_TRIVY, GATE_TRUFFLEHOG, GATE_SFCA
+             *                        maximum findings allowed, e.g. "CRITICAL=0,HIGH=5".
+             *                        A severity that is not listed is reported but never blocks.
+             */
+            import { spawnSync } from 'node:child_process';
+            import { createHash } from 'node:crypto';
+            import fs from 'node:fs';
+            import path from 'node:path';
+
+            // ---------------------------------------------------------------------------
+            // Pinned tool versions. When you change a version, update its checksums from
+            // the *_checksums.txt file on the project's GitHub release page.
+            // ---------------------------------------------------------------------------
+            const TRIVY_VERSION = '0.77.0';
+            const TRUFFLEHOG_VERSION = '3.101.0';
+            const SF_CLI_VERSION = '2.162.7';
+            const CODE_ANALYZER_VERSION = '5.17.0';
+            const JAVA_TAG = 'jdk-21.0.13.1%2B2';
+            const JAVA_FILE = '21.0.13.1_2';
+
+            const TRIVY_URL = `https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_`;
+            const TH_URL = `https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION}_`;
+            const JAVA_URL = `https://github.com/adoptium/temurin21-binaries/releases/download/${JAVA_TAG}/OpenJDK21U-jre_`;
+            const DOWNLOADS = {
+              'trivy/linux/x64': [`${TRIVY_URL}Linux-64bit.tar.gz`, 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6'],
+              'trivy/linux/arm64': [`${TRIVY_URL}Linux-ARM64.tar.gz`, 'fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595'],
+              'trivy/win32/x64': [`${TRIVY_URL}windows-64bit.zip`, 'a9edb7f1fa8cc1617368dc9012a949448f37e0649f3995028bf15d0915115ceb'],
+              'trufflehog/linux/x64': [`${TH_URL}linux_amd64.tar.gz`, '6e23e5a51c4be627243c31300c3b00f0aa8582d8de691c6be1d0a0b4e4108b67'],
+              'trufflehog/linux/arm64': [`${TH_URL}linux_arm64.tar.gz`, '24238c8ce1fd697755db00a229378c629e1f99bef43649e26632e845c3dcf0ea'],
+              'trufflehog/win32/x64': [`${TH_URL}windows_amd64.tar.gz`, 'e14480f3e45136492a464129217e9551bc656ae56fdca553b237b1cc6a09fbdd'],
+              'java/linux/x64': [`${JAVA_URL}x64_linux_hotspot_${JAVA_FILE}.tar.gz`, '18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0'],
+              'java/linux/arm64': [`${JAVA_URL}aarch64_linux_hotspot_${JAVA_FILE}.tar.gz`, '52bc58323d9266538a6361a3cf8365fc1186dd9510d7f33f623681c4aabb7e72'],
+              'java/win32/x64': [`${JAVA_URL}x64_windows_hotspot_${JAVA_FILE}.zip`, 'e15ee1e54a5a3b38027a09cedfa87bc3348d7dd3ce50866dd3d9671d7fffc6c1'],
+            };
+
+            // ---------------------------------------------------------------------------
+            // Scanner order, severities (worst first) and default gates
+            // ---------------------------------------------------------------------------
+            const SCANNERS = {
+              trivy: {
+                title: 'Trivy', gateEnv: 'GATE_TRIVY', gate: 'CRITICAL=0,HIGH=0',
+                levels: ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN'], scan: scanTrivy,
+              },
+              trufflehog: {
+                // VERIFIED = secret is live; UNKNOWN = check could not complete; UNVERIFIED = pattern match
+                title: 'TruffleHog', gateEnv: 'GATE_TRUFFLEHOG', gate: 'VERIFIED=0,UNKNOWN=0',
+                levels: ['VERIFIED', 'UNKNOWN', 'UNVERIFIED'], scan: scanTrufflehog,
+              },
+              sfca: {
+                title: 'Salesforce Code Analyzer', gateEnv: 'GATE_SFCA', gate: 'CRITICAL=0,HIGH=0',
+                levels: ['CRITICAL', 'HIGH', 'MODERATE', 'LOW', 'INFO'], scan: scanSfca,
+              },
+            };
+            const MAX_LISTED = 25;               // findings listed per scanner in the console and summary
+            const TIMEOUT_MS = 30 * 60 * 1000;   // per external command
+            const WINDOWS = process.platform === 'win32';
+
+            const WORK = path.resolve(env('SCAN_WORKDIR', 'secscan'));
+            const SOURCE = path.join(WORK, 'source');
+            const TOOLS = path.join(WORK, 'tools');
+            const REPORTS = path.join(WORK, 'reports');
+            const STATE = path.join(WORK, 'state');
+
+            /** The scan could not be completed. Always fails the build. */
+            class ScanError extends Error {}
+
+            // ---------------------------------------------------------------------------
+            // Helpers
+            // ---------------------------------------------------------------------------
+
+            /** Azure Pipelines executes log lines containing ##vso[...], so a crafted file name
+             *  in the scanned repo could otherwise control the build. */
+            function clean(text) {
+              return String(text).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, ' ').replace(/#(?=#)/g, '# ');
+            }
+            function say(text = '') { console.log(clean(text)); }
+
+            function env(name, fallback = '') {
+              const value = (process.env[name] ?? '').trim();
+              // An undefined pipeline variable arrives as its own unexpanded $-expression.
+              return !value || value.startsWith('$' + '(') ? fallback : value;
+            }
+
+            /** Environment for child processes, without the Azure DevOps credentials. */
+            function childEnv(extra = {}) {
+              const hidden = ['SYSTEM_ACCESSTOKEN', 'ADO_PAT'];
+              const kept = Object.entries(process.env).filter(([key]) => !hidden.includes(key.toUpperCase()));
+              return { ...Object.fromEntries(kept), ...extra };
+            }
+
+            /** Run a command without a shell and return its stdout. */
+            function run(command, args, { cwd, environment = childEnv() } = {}) {
+              const name = path.basename(command);
+              const result = spawnSync(command, args, {
+                cwd, env: environment, encoding: 'utf8', timeout: TIMEOUT_MS, windowsHide: true,
+                maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+              });
+              if (result.error?.code === 'ENOENT') throw new ScanError(`Command not found: ${command}`);
+              if (result.error) throw new ScanError(`${name} failed: ${result.error.message}`);
+              if (result.status !== 0) {
+                const detail = (result.stderr.trim() || result.stdout.trim()).slice(-3000);
+                throw new ScanError(`${name} exited with code ${result.status}\n${detail}`);
+              }
+              return result.stdout;
+            }
+
+            function writeJson(file, data) {
+              fs.mkdirSync(path.dirname(file), { recursive: true });
+              fs.writeFileSync(file, JSON.stringify(data, null, 2));
+            }
+            function readJson(file) {
+              try {
+                return JSON.parse(fs.readFileSync(file, 'utf8'));
+              } catch (error) {
+                throw new ScanError(`Cannot read ${path.basename(file)}: ${error.message}`);
+              }
+            }
+            function readRepo() {
+              if (!fs.existsSync(path.join(STATE, 'repo.json'))) {
+                throw new ScanError('No repository was cloned. Fix the "prepare" step first; its log has the cause.');
+              }
+              return readJson(path.join(STATE, 'repo.json'));
+            }
+
+            /** Delete a folder, including the read-only files git creates on Windows. */
+            function removeTree(folder) {
+              if (!fs.existsSync(folder)) return;
+              if (WINDOWS) {
+                for (const entry of fs.readdirSync(folder, { recursive: true, withFileTypes: true })) {
+                  if (entry.isFile()) fs.chmodSync(path.join(entry.parentPath ?? entry.path, entry.name), 0o666);
+                }
+              }
+              fs.rmSync(folder, { recursive: true, force: true, maxRetries: 3 });
+            }
+
+            function percent(part, whole) { return whole ? (100 * part) / whole : 0; }
+            function fixed(value) { return `${value.toFixed(1)}%`; }
+
+            function parseGate(key) {
+              const spec = SCANNERS[key];
+              const limits = {};
+              for (const item of env(spec.gateEnv, spec.gate).split(',').map((s) => s.trim()).filter(Boolean)) {
+                const match = /^([A-Za-z]+)\s*=\s*(\d+)$/.exec(item);
+                const level = match?.[1].toUpperCase();
+                if (!spec.levels.includes(level)) {
+                  throw new ScanError(`Invalid ${spec.gateEnv} entry '${item}'. Use e.g. ${spec.gate}; levels: ${spec.levels.join(', ')}`);
+                }
+                limits[level] = Number(match[2]);
+              }
+              if (!Object.keys(limits).length) throw new ScanError(`${spec.gateEnv} does not define any limit`);
+              return limits;
+            }
+
+            /** Download a pinned archive, verify its SHA-256 and extract it (or only the named member). */
+            async function download(name, member) {
+              // Windows ARM64 runs the x64 build through emulation.
+              const key = `${name}/${process.platform}/${WINDOWS ? 'x64' : process.arch}`;
+              if (!DOWNLOADS[key]) throw new ScanError(`No download configured for ${key}`);
+              const [url, expected] = DOWNLOADS[key];
+              const folder = path.join(TOOLS, name);
+              const archive = url.slice(url.lastIndexOf('/') + 1);
+              removeTree(folder);
+              fs.mkdirSync(folder, { recursive: true });
+
+              say(`Downloading ${archive}`);
+              let data;
+              for (let attempt = 1; !data; attempt++) {
+                try {
+                  const response = await fetch(url, { signal: AbortSignal.timeout(5 * 60 * 1000) });
+                  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                  data = Buffer.from(await response.arrayBuffer());
+                } catch (error) {
+                  if (attempt === 3) throw new ScanError(`Download failed: ${url}: ${error.cause?.message ?? error.message}`);
+                  await new Promise((resolve) => setTimeout(resolve, 5000 * attempt));
+                }
+              }
+              if (createHash('sha256').update(data).digest('hex') !== expected) {
+                throw new ScanError(`Checksum mismatch for ${archive}; refusing to run it`);
+              }
+              fs.writeFileSync(path.join(folder, archive), data);
+              // Windows 10+ ships a tar that also reads zip. Use its full path, because Git for
+              // Windows can put a different tar first on PATH.
+              const tar = WINDOWS ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+              run(tar, ['-xf', archive, ...(member ? [member] : [])], { cwd: folder });
+              fs.rmSync(path.join(folder, archive));
+              return folder;
+            }
+
+            async function installBinary(name) {
+              const exe = WINDOWS ? `${name}.exe` : name;
+              return path.join(await download(name, exe), exe);
+            }
+          PART_2: |
+            // ---------------------------------------------------------------------------
+            // Stage 1: discover and clone the first repository
+            // ---------------------------------------------------------------------------
+            function adoAuth() {
+              const pat = env('ADO_PAT');
+              if (pat) return `Basic ${Buffer.from(`:${pat}`).toString('base64')}`;
+              const token = env('SYSTEM_ACCESSTOKEN');
+              if (token) return `Bearer ${token}`;
+              throw new ScanError('No credentials. Map SYSTEM_ACCESSTOKEN to System.AccessToken in the YAML, or set ADO_PAT.');
+            }
+
+            async function listRepos(base, auth) {
+              let response;
+              try {
+                // ADO redirects to a login page on bad credentials; never follow with the token.
+                response = await fetch(`${base}/_apis/git/repositories?api-version=7.0`, {
+                  headers: { Authorization: auth, Accept: 'application/json' },
+                  redirect: 'manual', signal: AbortSignal.timeout(60_000),
+                });
+              } catch (error) {
+                throw new ScanError(`Could not reach Azure DevOps: ${error.cause?.message ?? error.message}`);
+              }
+              if (response.status !== 200) {
+                throw new ScanError(`Azure DevOps returned HTTP ${response.status} when listing repositories. `
+                  + 'Check the token and its Code (Read) permission.');
+              }
+              try {
+                return (await response.json()).value;
+              } catch {
+                throw new ScanError('Azure DevOps did not return JSON when listing repositories');
+              }
+            }
+
+            function chooseRepo(repos) {
+              // The API does not document an order, so sort by name to make "first" repeatable.
+              const order = (repo) => repo.name.toLowerCase();
+              let usable = repos.filter((r) => !r.isDisabled && r.defaultBranch)
+                .sort((a, b) => (order(a) < order(b) ? -1 : 1));
+              say(`Repositories visible to this token: ${repos.length} (${usable.length} enabled and not empty)`);
+              usable.forEach((repo, index) => say(`  ${index + 1}. ${repo.name}`));
+              const wanted = env('SCAN_REPO', 'auto').toLowerCase();
+              if (wanted !== 'auto') {
+                usable = usable.filter((repo) => order(repo) === wanted);
+                if (!usable.length) throw new ScanError(`Repository '${wanted}' was not found, is empty, or is not visible to this token`);
+              }
+              if (!usable.length) throw new ScanError('No usable repository is visible to this token');
+              return usable[0];
+            }
+
+            async function stagePrepare() {
+              const collection = env('SYSTEM_COLLECTIONURI');
+              const project = env('SYSTEM_TEAMPROJECT');
+              if (!collection || !project) throw new ScanError('SYSTEM_COLLECTIONURI and SYSTEM_TEAMPROJECT must be set');
+              [SOURCE, REPORTS, STATE].forEach(removeTree);
+              [REPORTS, STATE].forEach((folder) => fs.mkdirSync(folder, { recursive: true }));
+
+              const [, major, minor] = /(\d+)\.(\d+)/.exec(run('git', ['--version'])) ?? [];
+              if (Number(major) * 100 + Number(minor) < 231) throw new ScanError(`git 2.31 or later is required; this agent has ${major}.${minor}`);
+
+              const base = `${collection.replace(/\/+$/, '')}/${encodeURIComponent(project)}`;
+              const auth = adoAuth();
+              const repo = chooseRepo(await listRepos(base, auth));
+              const branch = repo.defaultBranch.replace(/^refs\/heads\//, '');
+              say(`Selected: ${repo.name} (default branch: ${branch})`);
+
+              // The credential goes through the environment, so it is not visible in the
+              // process list and is never written to .git/config.
+              const gitEnv = childEnv({
+                GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1', GIT_CONFIG_COUNT: '1',
+                GIT_CONFIG_KEY_0: `http.${new URL(base).origin}/.extraheader`,
+                GIT_CONFIG_VALUE_0: `Authorization: ${auth}`,
+              });
+              run('git', ['-c', 'credential.helper=', 'clone', '--quiet',
+                '-c', 'core.longpaths=true', '-c', 'core.autocrlf=false', '-c', 'core.symlinks=false',
+                `${base}/_git/${encodeURIComponent(repo.name)}`, SOURCE], { environment: gitEnv });
+
+              const commit = run('git', ['rev-parse', 'HEAD'], { cwd: SOURCE }).trim();
+              const files = run('git', ['ls-files', '-z'], { cwd: SOURCE }).split('\0').filter(Boolean);
+              if (!files.length) throw new ScanError('The selected repository has no files on its default branch');
+              writeJson(path.join(STATE, 'repo.json'), { name: repo.name, project, branch, commit, files });
+              say(`Cloned ${files.length} files at commit ${commit.slice(0, 10)}`);
+              if (env('TF_BUILD')) console.log('##vso[task.setvariable variable=repoReady]true');   // lets the scan steps run
+              return 0;
+            }
+
+            // ---------------------------------------------------------------------------
+            // Stage 2: Trivy
+            // ---------------------------------------------------------------------------
+            async function scanTrivy() {
+              const exe = await installBinary('trivy');
+              const report = path.join(REPORTS, 'trivy.json');
+              // Secret scanning is left to TruffleHog so that a secret is not counted twice.
+              run(exe, ['filesystem', '--scanners', 'vuln,misconfig', '--format', 'json', '--output', report,
+                '--cache-dir', path.join(TOOLS, 'trivy-cache'), '--timeout', '30m', '--quiet', SOURCE], { cwd: WORK });
+              const findings = [];
+              for (const { Target: file = '', Vulnerabilities, Misconfigurations } of readJson(report).Results ?? []) {
+                for (const item of Vulnerabilities ?? []) {
+                  const fix = item.FixedVersion ? ` -> fixed in ${item.FixedVersion}` : ' (no fix available)';
+                  findings.push({
+                    level: item.Severity, rule: item.VulnerabilityID, file, line: null,
+                    message: `${item.PkgName} ${item.InstalledVersion}${fix}`,
+                  });
+                }
+                for (const item of Misconfigurations ?? []) {
+                  if ((item.Status ?? 'FAIL') !== 'FAIL') continue;
+                  findings.push({
+                    level: item.Severity, rule: item.ID ?? 'misconfig', file,
+                    line: item.CauseMetadata?.StartLine ?? null, message: item.Title ?? '',
+                  });
+                }
+              }
+              return { findings };
+            }
+
+            // ---------------------------------------------------------------------------
+            // Stage 3: TruffleHog
+            // ---------------------------------------------------------------------------
+            async function scanTrufflehog() {
+              const exe = await installBinary('trufflehog');
+              // The relative URI works on both systems; an absolute file:// URI breaks on Windows
+              // drive letters. Trusting the git config is safe: this script created the clone.
+              const output = run(exe, ['git', `file://./${path.basename(SOURCE)}`, '--trust-local-git-config', '--json',
+                '--no-update', '--results=verified,unknown,unverified', '--fail-on-scan-errors'], { cwd: WORK });
+              const findings = [];
+              for (const line of output.split('\n').filter((text) => text.trim())) {
+                let item;
+                try {
+                  item = JSON.parse(line);
+                } catch {
+                  throw new ScanError('TruffleHog returned output that is not valid JSON');
+                }
+                if (!item.DetectorName) continue;
+                const where = item.SourceMetadata?.Data?.Git ?? {};
+                // The secret itself (Raw, RawV2, Redacted) is deliberately never stored.
+                findings.push({
+                  level: item.Verified ? 'VERIFIED' : item.VerificationError ? 'UNKNOWN' : 'UNVERIFIED',
+                  rule: item.DetectorName, file: where.file ?? '', line: where.line ?? null,
+                  message: `commit ${(where.commit ?? '').slice(0, 10)} on ${(where.timestamp ?? '').slice(0, 10)}`,
+                });
+              }
+              writeJson(path.join(REPORTS, 'trufflehog-redacted.json'), findings);
+              return { findings };
+            }
+
+            // ---------------------------------------------------------------------------
+            // Stage 4: Salesforce Code Analyzer v5
+            // ---------------------------------------------------------------------------
+
+            function javaVersion(java) {
+              const { stdout = '', stderr = '' } = spawnSync(java, ['-version'], { encoding: 'utf8', env: childEnv() });
+              return Number(/version "(\d+)/.exec(`${stdout}${stderr}`)?.[1] ?? 0);   // Java 8 reports "1.8" and yields 1
+            }
+
+            /** Use Java 11+ from the agent if there is one, otherwise download a pinned Java 21. */
+            async function salesforceEnv() {
+              const exe = WINDOWS ? 'java.exe' : 'java';
+              const names = [21, 17, 11].flatMap((v) => [`JAVA_HOME_${v}_X64`, `JAVA_HOME_${v}_ARM64`]);
+              let home = [...names, 'JAVA_HOME'].map((name) => process.env[name])
+                .find((dir) => dir && javaVersion(path.join(dir, 'bin', exe)) >= 11);
+              if (!home && javaVersion(exe) < 11) {
+                say('No Java 11+ on this agent; downloading Java 21');
+                const folder = await download('java');
+                home = path.join(folder, fs.readdirSync(folder)[0]);
+              }
+              const result = childEnv({
+                SF_DATA_DIR: path.join(TOOLS, 'sf-data'), SF_DISABLE_TELEMETRY: 'true',
+                SF_AUTOUPDATE_DISABLE: 'true', SF_SKIP_NEW_VERSION_CHECK: 'true',
+              });
+              if (home) {
+                const pathKey = Object.keys(result).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';   // "Path" on Windows
+                result[pathKey] = [path.join(home, 'bin'), result[pathKey]].join(path.delimiter);
+                result.JAVA_HOME = home;
+              } else {
+                delete result.JAVA_HOME;   // unset or too old; the Java on PATH is fine
+              }
+              return result;
+            }
+
+            /** Find npm's JavaScript entry point. Node cannot start npm.cmd on Windows without a shell. */
+            function findNpm() {
+              const nodeDir = path.dirname(fs.realpathSync(process.execPath));
+              const candidates = [
+                path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),                // Windows
+                path.join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),   // Linux
+                '/usr/share/nodejs/npm/bin/npm-cli.js',                                        // Debian / Ubuntu package
+              ];
+              const found = candidates.find((file) => fs.existsSync(file));
+              if (!found) throw new ScanError(`npm was not found next to ${process.execPath}`);
+              return found;
+            }
+
+            async function scanSfca(repo) {
+              const environment = await salesforceEnv();
+              const prefix = path.join(TOOLS, 'sf-cli');
+              fs.mkdirSync(prefix, { recursive: true });
+              say(`Installing Salesforce CLI ${SF_CLI_VERSION} and Code Analyzer ${CODE_ANALYZER_VERSION}`);
+              run(process.execPath, [findNpm(), 'install', '--prefix', prefix, '--no-audit', '--no-fund', '--loglevel=error',
+                `@salesforce/cli@${SF_CLI_VERSION}`], { cwd: prefix, environment });
+              const sf = path.join(prefix, 'node_modules', '@salesforce', 'cli', 'bin', 'run.js');
+              run(process.execPath, [sf, 'plugins', 'install', `code-analyzer@${CODE_ANALYZER_VERSION}`],
+                { cwd: prefix, environment });
+
+              const report = path.join(REPORTS, 'salesforce-code-analyzer.json');
+              // Running inside the clone lets Code Analyzer pick up the repo's own code-analyzer.yml.
+              run(process.execPath, [sf, 'code-analyzer', 'run', '--workspace', '.',
+                '--rule-selector', env('SF_RULE_SELECTOR', 'Recommended'),
+                '--output-file', report, '--output-file', report.replace(/\.json$/, '.html')],
+              { cwd: SOURCE, environment });
+
+              const names = { 1: 'CRITICAL', 2: 'HIGH', 3: 'MODERATE', 4: 'LOW', 5: 'INFO' };
+              const findings = [];
+              const broken = [];
+              const warnings = [];
+              for (const item of readJson(report).violations ?? []) {
+                // Code Analyzer reports an engine that could not run as a violation.
+                if (item.rule === 'UninstantiableEngineError' && item.engine === 'flow' && /python/i.test(item.message)) {
+                  // Only the Flow engine needs Python. Everything else has been scanned.
+                  const flows = repo.files.filter((file) => /\.flow(-meta\.xml)?$/i.test(file)).length;
+                  if (flows) warnings.push(`${flows} Flow file(s) NOT scanned: Code Analyzer's Flow engine needs Python 3.10+ on the agent`);
+                  continue;
+                }
+                if (['UnexpectedEngineError', 'UninstantiableEngineError'].includes(item.rule)) {
+                  broken.push(`${item.engine}: ${item.message.slice(0, 500)}`);
+                  continue;
+                }
+                const place = item.locations?.[item.primaryLocationIndex ?? 0] ?? {};
+                findings.push({
+                  level: names[item.severity], rule: `${item.engine}:${item.rule}`,
+                  file: place.file ?? '', line: place.startLine ?? null, message: item.message ?? '',
+                });
+              }
+              if (broken.length) throw new ScanError(`Code Analyzer engine failure:\n${broken.join('\n')}`);
+              return { findings, warnings };
+            }
+          PART_3: |
+            // ---------------------------------------------------------------------------
+            // Results and gates
+            // ---------------------------------------------------------------------------
+            function normalise(file) {
+              const result = file.replaceAll('\\', '/');
+              const root = `${SOURCE.replaceAll('\\', '/')}/`;
+              const relative = result.toLowerCase().startsWith(root.toLowerCase()) ? result.slice(root.length) : result;
+              return relative.replace(/^\.\//, '');
+            }
+
+            function evaluate(key, { findings, warnings = [] }, limits, repo) {
+              const { levels } = SCANNERS[key];
+              for (const finding of findings) {
+                finding.file = normalise(finding.file);
+                if (!levels.includes(finding.level)) finding.level = levels.includes('UNKNOWN') ? 'UNKNOWN' : levels[0];
+              }
+              findings.sort((a, b) => levels.indexOf(a.level) - levels.indexOf(b.level)
+                || a.file.localeCompare(b.file) || (a.line ?? 0) - (b.line ?? 0));
+              const total = findings.length;
+              let violations = 0;
+              const rows = levels.map((level) => {
+                const count = findings.filter((f) => f.level === level).length;
+                const limit = limits[level] ?? null;
+                const failed = limit !== null && count > limit;
+                if (failed) violations += count;
+                return { level, count, percent: percent(count, total), limit, gate: failed ? 'FAIL' : limit === null ? 'report only' : 'PASS' };
+              });
+              // Files that exist only in git history are left out, so this can never exceed 100%.
+              const tracked = new Set(repo.files);
+              const affected = new Set(findings.map((f) => f.file).filter((file) => tracked.has(file))).size;
+              return {
+                scanner: key, status: violations ? 'FAIL' : 'PASS', total, rows, warnings,
+                gateViolations: violations, gateViolationPercent: percent(violations, total),
+                filesAffected: affected, filesTotal: repo.files.length,
+                filesAffectedPercent: percent(affected, repo.files.length), findings,
+              };
+            }
+
+            function printResult(result) {
+              const line = (a, b, c, d, e) => say(`${a.padEnd(12)}${String(b).padStart(7)}${c.padStart(16)}${String(d).padStart(10)}   ${e}`);
+              say(`\n${SCANNERS[result.scanner].title} results`);
+              line('Severity', 'Count', '% of findings', 'Allowed', 'Gate');
+              say('-'.repeat(62));
+              for (const row of result.rows) line(row.level, row.count, fixed(row.percent), row.limit ?? '-', row.gate);
+              say('-'.repeat(62));
+              say(`Total findings        : ${result.total}`);
+              say(`Violating the gate    : ${result.gateViolations} (${fixed(result.gateViolationPercent)} of findings)`);
+              say(`Files with findings   : ${result.filesAffected} of ${result.filesTotal} (${fixed(result.filesAffectedPercent)} of files)`);
+              for (const f of result.findings.slice(0, MAX_LISTED)) {
+                say(`  [${f.level}] ${f.rule}  ${f.file}${f.line ? `:${f.line}` : ''}  ${f.message.replace(/\s+/g, ' ').slice(0, 140)}`);
+              }
+              if (result.total > MAX_LISTED) say(`  ... ${result.total - MAX_LISTED} more in the published report`);
+              for (const text of result.warnings) say(`WARNING: ${text}`);
+              say(`SECURITY GATE: ${result.status}`);
+            }
+
+            async function stageScan(key) {
+              const stateFile = path.join(STATE, `${key}.json`);
+              const fail = (error) => writeJson(stateFile, { scanner: key, status: 'ERROR', error });
+              // Written first, so a crash or cancelled step can never look like a pass.
+              fail('Scan did not finish');
+              try {
+                const repo = readRepo();
+                const limits = parseGate(key);
+                say(`Scanning ${repo.name} with ${SCANNERS[key].title}`);
+                const result = evaluate(key, await SCANNERS[key].scan(repo), limits, repo);
+                writeJson(stateFile, result);
+                printResult(result);
+                return result.status === 'PASS' ? 0 : 1;
+              } catch (error) {
+                fail(error.message);
+                throw error;
+              }
+            }
+
+            function md(text) {
+              return clean(text).replace(/\s+/g, ' ').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+                .replace(/([|`*_[\]\\])/g, '\\$1');
+            }
+
+            function stageGate() {
+              const repo = readRepo();
+              const results = Object.keys(SCANNERS).map((key) => {
+                const file = path.join(STATE, `${key}.json`);
+                return fs.existsSync(file) ? readJson(file) : { scanner: key, status: 'ERROR', error: 'Scan did not run' };
+              });
+              const total = results.reduce((sum, r) => sum + (r.total ?? 0), 0);
+              const violations = results.reduce((sum, r) => sum + (r.gateViolations ?? 0), 0);
+              const overall = results.every((r) => r.status === 'PASS') ? 'PASS' : 'FAIL';
+              const closing = `${violations} of ${total} findings (${fixed(percent(violations, total))}) violate a gate`;
+
+              const line = (cells) => say(cells.map((c, i) => (i === 0 ? c.padEnd(26) : i === 6 ? `   ${c}` : c.padStart([0, 9, 10, 12, 13, 9][i]))).join(''));
+              const out = [`# Security scan: ${overall}`, '',
+                `Repository **${md(repo.name)}**, branch ${md(repo.branch)}, commit ${repo.commit.slice(0, 10)}`, '',
+                '| # | Scanner | Findings | % of all findings | Gate violations | % violating gate | Files affected | Gate |',
+                '|---|---|---:|---:|---:|---:|---:|---|'];
+              say(`\nFINAL SECURITY GATE - ${repo.name} @ ${repo.commit.slice(0, 10)}`);
+              line(['Scanner', 'Findings', '% of all', 'Violations', '% violating', '% files', 'Gate']);
+              say('-'.repeat(90));
+              results.forEach((r, index) => {
+                const { title } = SCANNERS[r.scanner];
+                const cells = r.status === 'ERROR' ? ['-', '-', '-', '-', '-']
+                  : [String(r.total), fixed(percent(r.total, total)), String(r.gateViolations), fixed(r.gateViolationPercent), fixed(r.filesAffectedPercent)];
+                line([title, ...cells, r.status]);
+                if (r.status !== 'ERROR') cells[4] = `${r.filesAffected}/${r.filesTotal} (${cells[4]})`;
+                out.push(`| ${index + 1} | ${title} | ${cells.join(' | ')} | ${r.status} |`);
+              });
+              say('-'.repeat(90));
+              for (const text of results.flatMap((r) => r.warnings ?? [])) say(`WARNING: ${text}`);
+              say(closing);
+              say(`OVERALL: ${overall}`);
+
+              out.push('', `**${closing}.**`);
+              for (const r of results) {
+                out.push('', `## ${SCANNERS[r.scanner].title}`, '');
+                if (r.status === 'ERROR') { out.push(`Scan failed: ${md(r.error.slice(0, 500))}`); continue; }
+                for (const text of r.warnings) out.push(`**Warning:** ${md(text)}`, '');
+                out.push('| Severity | Count | % of findings | Allowed | Gate |', '|---|---:|---:|---:|---|');
+                for (const x of r.rows) out.push(`| ${x.level} | ${x.count} | ${fixed(x.percent)} | ${x.limit ?? '-'} | ${x.gate} |`);
+                if (!r.findings.length) continue;
+                out.push('', '| Severity | Rule | Location | Detail |', '|---|---|---|---|');
+                for (const f of r.findings.slice(0, MAX_LISTED)) {
+                  out.push(`| ${f.level} | ${md(f.rule)} | ${md(f.file + (f.line ? `:${f.line}` : ''))} | ${md(f.message.slice(0, 200))} |`);
+                }
+                if (r.total > MAX_LISTED) out.push('', `${r.total - MAX_LISTED} more in the published artifact.`);
+              }
+              const summary = path.join(REPORTS, 'summary.md');
+              fs.writeFileSync(summary, `${out.join('\n')}\n`);
+              const { files, ...repository } = repo;
+              writeJson(path.join(REPORTS, 'summary.json'), {
+                repository, overall, totalFindings: total, gateViolations: violations,
+                gateViolationPercent: percent(violations, total), scanners: results,
+              });
+              if (env('TF_BUILD')) console.log(`##vso[task.uploadsummary]${summary}`);   // shows the report on the run page
+              return overall === 'PASS' ? 0 : 1;
+            }
+
+            // ---------------------------------------------------------------------------
+            async function main() {
+              const stages = ['prepare', ...Object.keys(SCANNERS), 'gate'];
+              const wanted = process.argv[2];
+              if (process.argv.length !== 3 || ![...stages, 'all'].includes(wanted)) {
+                console.log(`Usage: node security-scan.mjs {${stages.join('|')}|all}`);
+                return 2;
+              }
+              if (Number(process.versions.node.split('.')[0]) < 20) {
+                console.log(`Node.js 20 or later is required; this is ${process.version}`);
+                return 2;
+              }
+              let worst = 0;
+              for (const stage of wanted === 'all' ? stages : [wanted]) {
+                say(`\n===== ${stage.toUpperCase()} =====`);
+                let code;
+                try {
+                  code = stage === 'prepare' ? await stagePrepare() : stage === 'gate' ? stageGate() : await stageScan(stage);
+                } catch (error) {
+                  const text = error instanceof ScanError ? error.message : error.stack;
+                  say(`ERROR: ${text}`);
+                  fs.mkdirSync(REPORTS, { recursive: true });
+                  fs.appendFileSync(path.join(REPORTS, 'errors.txt'), `${stage}: ${text}\n`);
+                  code = 2;
+                  if (stage === 'prepare') return code;   // nothing to scan
+                }
+                worst = Math.max(worst, code);
+              }
+              return worst;
+            }
+
+            process.exitCode = await main();
+
+      - script: node "$(SCAN_SCRIPT)" prepare
         displayName: 1. Find and clone first repo
         env:
           SYSTEM_ACCESSTOKEN: $(System.AccessToken)
           ADO_PAT: $(ADO_PAT)   # optional secret variable; see the notes on repo permissions
 
-      # succeededOrFailed() lets every scanner report even when an earlier gate fails.
-      - script: node security-scan.mjs trivy
+      # Every scanner reports even when an earlier gate fails, but only if a repo was cloned.
+      - script: node "$(SCAN_SCRIPT)" trivy
         displayName: 2. Trivy
-        condition: succeededOrFailed()
+        condition: and(succeededOrFailed(), eq(variables['repoReady'], 'true'))
 
-      - script: node security-scan.mjs trufflehog
+      - script: node "$(SCAN_SCRIPT)" trufflehog
         displayName: 3. TruffleHog
-        condition: succeededOrFailed()
+        condition: and(succeededOrFailed(), eq(variables['repoReady'], 'true'))
 
-      - script: node security-scan.mjs sfca
+      - script: node "$(SCAN_SCRIPT)" sfca
         displayName: 4. Salesforce Code Analyzer
-        condition: succeededOrFailed()
+        condition: and(succeededOrFailed(), eq(variables['repoReady'], 'true'))
 
-      - script: node security-scan.mjs gate
+      - script: node "$(SCAN_SCRIPT)" gate
         displayName: 5. Final security gate
-        condition: succeededOrFailed()
+        condition: and(succeededOrFailed(), eq(variables['repoReady'], 'true'))
 
       - publish: $(Agent.TempDirectory)/secscan/reports
         displayName: Publish reports
         artifact: security-reports-$(System.JobAttempt)
-        condition: succeededOrFailed()
+        condition: and(succeededOrFailed(), eq(variables['repoReady'], 'true'))
