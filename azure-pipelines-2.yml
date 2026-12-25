@@ -1,0 +1,78 @@
+# Runs security-scan.mjs (same folder, repo root; no Python needed) on an Ubuntu or Windows agent.
+# Order: prepare -> Trivy -> TruffleHog -> Salesforce Code Analyzer -> final gate.
+
+trigger: none
+pr: none
+
+parameters:
+  - name: agentImage
+    displayName: Agent
+    type: string
+    default: ubuntu-latest
+    values:
+      - ubuntu-latest
+      - windows-latest
+      - self-hosted
+  - name: selfHostedPool
+    displayName: Pool name (only used when Agent is self-hosted)
+    type: string
+    default: Default
+  - name: repository
+    displayName: Repository to scan (auto = first repo in the project)
+    type: string
+    default: auto
+
+variables:
+  SCAN_WORKDIR: $(Agent.TempDirectory)/secscan
+  SCAN_REPO: ${{ parameters.repository }}
+  NODE_USE_ENV_PROXY: 1   # lets Node downloads honour HTTPS_PROXY on agents behind a proxy
+  # Security gates: maximum findings allowed. Severities not listed are reported only.
+  GATE_TRIVY: CRITICAL=0,HIGH=0
+  GATE_TRUFFLEHOG: VERIFIED=0,UNKNOWN=0
+  GATE_SFCA: CRITICAL=0,HIGH=0
+
+jobs:
+  - job: SecurityScan
+    displayName: Security scan
+    timeoutInMinutes: 60
+    pool:
+      ${{ if eq(parameters.agentImage, 'self-hosted') }}:
+        name: ${{ parameters.selfHostedPool }}
+      ${{ else }}:
+        vmImage: ${{ parameters.agentImage }}
+    steps:
+      - checkout: self
+        fetchDepth: 1
+
+      - task: NodeTool@0
+        displayName: Use Node.js 22
+        inputs:
+          versionSpec: '22.x'
+
+      - script: node security-scan.mjs prepare
+        displayName: 1. Find and clone first repo
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          ADO_PAT: $(ADO_PAT)   # optional secret variable; see the notes on repo permissions
+
+      # succeededOrFailed() lets every scanner report even when an earlier gate fails.
+      - script: node security-scan.mjs trivy
+        displayName: 2. Trivy
+        condition: succeededOrFailed()
+
+      - script: node security-scan.mjs trufflehog
+        displayName: 3. TruffleHog
+        condition: succeededOrFailed()
+
+      - script: node security-scan.mjs sfca
+        displayName: 4. Salesforce Code Analyzer
+        condition: succeededOrFailed()
+
+      - script: node security-scan.mjs gate
+        displayName: 5. Final security gate
+        condition: succeededOrFailed()
+
+      - publish: $(Agent.TempDirectory)/secscan/reports
+        displayName: Publish reports
+        artifact: security-reports-$(System.JobAttempt)
+        condition: succeededOrFailed()
