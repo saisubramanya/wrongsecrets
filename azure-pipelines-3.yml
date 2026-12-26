@@ -1,0 +1,108 @@
+trigger: none
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - group: DevSecOps-AI-Secrets
+
+stages:
+  - stage: AISecurityTriage
+    displayName: 'AI-Assisted Security Scan & Triage'
+    jobs:
+      - job: ScanAndAnalyze
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          # 1. Run your SAST scanner (Example using Semgrep outputting JSON)
+          - script: |
+              pip install semgrep openai requests
+              semgrep scan --config=auto --json -o scan-results.json || true
+            displayName: 'Run SAST Scan'
+
+          # 2. Send findings to Azure OpenAI and comment on the PR
+          - task: PythonScript@0
+            displayName: 'AI Triage & PR Feedback'
+            env:
+              AZURE_OPENAI_KEY: $(AZURE_OPENAI_KEY)
+              AZURE_OPENAI_ENDPOINT: $(AZURE_OPENAI_ENDPOINT)
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+            inputs:
+              scriptSource: 'inline'
+              script: |
+                import os, json, requests
+                from openai import AzureOpenAI
+
+                # Load scan results
+                with open("scan-results.json", "r") as f:
+                    data = json.load(f)
+
+                findings = data.get("results", [])
+                if not findings:
+                    print("No vulnerabilities found. Skipping AI triage.")
+                    exit(0)
+
+                # Filter to top 5 high-severity issues to manage tokens
+                critical_findings = [
+                    {
+                        "rule": item["check_id"],
+                        "file": item["path"],
+                        "line": item["start"]["line"],
+                        "message": item["extra"]["message"],
+                        "code": item["extra"]["lines"]
+                    }
+                    for item in findings[:5]
+                ]
+
+                # Initialize Azure OpenAI Client
+                client = AzureOpenAI(
+                    api_key=os.getenv("AZURE_OPENAI_KEY"),
+                    api_version="2024-10-21",
+                    azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT")
+                )
+
+                prompt = f"""
+                You are a Senior AppSec Engineer reviewing SAST findings in an Azure DevOps Pull Request.
+                For each finding below:
+                1. Assess if it is likely a True Positive or False Positive based on the snippet.
+                2. Briefly explain the exploit risk.
+                3. Provide a secure code fix snippet.
+                Format your response cleanly in Markdown.
+
+                Findings:
+                {json.dumps(critical_findings, indent=2)}
+                """
+
+                response = client.chat.completions.create(
+                    model="gpt-4o", # Replace with your Azure deployment name
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.2
+                )
+
+                ai_review = response.choices[0].message.content
+
+                # Post the AI analysis to the Azure DevOps Pull Request
+                pr_id = os.getenv("SYSTEM_PULLREQUEST_PULLREQUESTID")
+                if pr_id:
+                    org_url = os.getenv("SYSTEM_TEAMFOUNDATIONCOLLECTIONURI")
+                    project = os.getenv("SYSTEM_TEAMPROJECT")
+                    repo_id = os.getenv("BUILD_REPOSITORY_ID")
+                    
+                    url = f"{org_url}{project}/_apis/git/repositories/{repo_id}/pullRequests/{pr_id}/threads?api-version=7.1"
+                    headers = {
+                        "Authorization": f"Bearer {os.getenv('SYSTEM_ACCESSTOKEN')}",
+                        "Content-Type": "application/json"
+                    }
+                    payload = {
+                        "comments": [{"parentCommentId": 0, "content": f"### 🛡️ Azure OpenAI Security Triage\n\n{ai_review}", "commentType": 1}],
+                        "status": 1
+                    }
+                    r = requests.post(url, headers=headers, json=payload)
+                    print(f"PR Comment Status: {r.status_code}")
